@@ -29,6 +29,9 @@ export class EncounterRepository {
         const tableInfo = this.db.prepare('PRAGMA table_info(encounters)').all() as { name: string }[];
         const columnNames = tableInfo.map(c => c.name);
 
+        if (!columnNames.includes('play_checkpoint')) {
+            this.db.prepare('ALTER TABLE encounters ADD COLUMN play_checkpoint TEXT').run();
+        }
         if (!columnNames.includes('terrain')) {
             this.db.prepare('ALTER TABLE encounters ADD COLUMN terrain TEXT').run();
         }
@@ -120,6 +123,12 @@ export class EncounterRepository {
         );
     }
 
+    savePlayCheckpoint(id: string, revision: number, rng: unknown): void {
+        const write = this.db.prepare('UPDATE encounters SET play_checkpoint = ? WHERE id = ?')
+            .run(JSON.stringify({ revision, rng }), id);
+        if (write.changes !== 1) throw new Error('Encounter disappeared during play');
+    }
+
     end(encounterId: string): boolean {
         const result = this.db.prepare(`
             UPDATE encounters
@@ -206,6 +215,7 @@ export class EncounterRepository {
 }
 
 interface EncounterRow {
+    play_checkpoint: string | null;
     id: string;
     region_id: string | null;
     tokens: string;

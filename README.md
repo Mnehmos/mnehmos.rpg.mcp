@@ -4,10 +4,10 @@
 [![License: ISC](https://img.shields.io/badge/license-ISC-blue.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue.svg)]()
 [![MCP](https://img.shields.io/badge/MCP-Compatible-green.svg)]()
-[![Tests](https://img.shields.io/badge/tests-2214%20passing-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/tests-2436%20passing-brightgreen.svg)]()
 [![Tools](https://img.shields.io/badge/MCP%20tools-36-blue.svg)]()
 
-**A rules-enforced RPG backend that turns any LLM into a game master who can't cheat.**
+**A persistent RPG backend with a trusted GM editor and rules-enforced combat for AI controllers.**
 
 ---
 
@@ -18,6 +18,27 @@
 You talk to an AI (Claude, GPT, etc.) in natural language. You say things like "I attack the goblin" or "I search the room for traps." The AI narrates what happens and describes the world.
 
 **The difference from pure AI storytelling:** This engine enforces the rules. When you attack, it actually rolls dice, checks armor class, calculates damage, and updates HP in a real database. The AI can't just decide you hit or miss—the math happens, and both you and the AI see the result.
+
+### Locked combat for AI-controlled turns
+
+The default server is a trusted GM editor. It permits world creation, character edits, explicit attack values and manual healing. Give an AI controller a separate locked server if it must play by the encounter rules.
+
+1. In trusted mode, create a fresh encounter using `combat_manage`. Give each combatant a unique ID, grid position, HP, AC, and a creature preset, character sheet or ability scores. Match HP to any linked character sheet. Copy the encounter ID and close the editor.
+2. Start the built server against the same database. Replace the example IDs and path.
+
+```sh
+RPG_LOCKED_ENCOUNTER=encounter-example RPG_LOCKED_ACTORS=goblin-1,goblin-2 \
+  node dist/server/index.js --db-path /absolute/path/to/campaign.db
+```
+
+3. Connect the AI only to this server. Keep the GM endpoint, database, process environment and other controllers outside its reach. For a human player, run a second locked process with their actor IDs. Omitting `RPG_LOCKED_ACTORS` lets the client control every turn, including passing it. An empty setting fails closed.
+4. Call the sole registered tool, `combat_play`, with `{"action":"get"}`. Read the revision and active ID. Every change requires both. For example, if goblin-1 acts first, send `{"action":"attack","actorId":"goblin-1","targetId":"hero","revision":0}`. Use the returned revision with `advance` to end that turn. After a timeout, read state before deciding whether to retry. A stale revision is rejected.
+
+The engine rolls melee attacks and checks turn ownership, action costs, movement, and spell resources. The client cannot supply damage, roll bonuses, AC, reach or raw healing. Stored revisions and dice state survive restarts. The locked tool supports move, Dash, Disengage, Dodge, Help, Ready and six spells. Use a single target for Fire Bolt, Sacred Flame, Magic Missile, Cure Wounds and Healing Word. Fireball takes a grid center in `targetPosition` and includes everyone within 20 feet, allies included.
+
+Help grants advantage on the next attack before the helper’s next turn. Dodge affects incoming attacks and Dexterity spell saves. Ready reserves one melee reaction. Its supported triggers are `when attacked` by an adjacent enemy making a weapon attack and `when an enemy enters reach` by ending a move adjacent from outside reach.
+
+This mode covers the listed mechanics in a prepared encounter. It does not verify narration, adjudicate arbitrary tabletop rules, or constrain a trusted GM. Use the committed state as the record of play. Avoid editing or running the same encounter in GM mode during locked play.
 
 ### What can you actually do?
 
@@ -327,7 +348,7 @@ src/
     ├── fuzzy-enum.ts      # Action matching with typo tolerance
     └── schema-shorthand.ts # Token-efficient parsing
 
-tests/                # 2214 tests mirroring src/ structure
+tests/                # Tests mirroring src/ structure
 docs/                 # White paper and LLM spatial guide
 ```
 

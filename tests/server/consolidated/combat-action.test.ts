@@ -67,6 +67,10 @@ describe('combat_action consolidated tool', () => {
                     position: { x: 5, y: 5 }
                 },
                 {
+                    id: 'ally-1', name: 'Ally', hp: 20, maxHp: 20, isEnemy: false,
+                    initiativeBonus: -10, position: { x: 4, y: 5 }
+                },
+                {
                     id: 'goblin-1',
                     name: 'Goblin',
                     initiativeBonus: 1,
@@ -510,7 +514,7 @@ describe('combat_action consolidated tool', () => {
                 action: 'help',
                 encounterId: testEncounterId,
                 actorId: 'hero-1',
-                targetId: 'goblin-1'  // In real game would be an ally
+                targetId: 'ally-1'
             }, ctx);
 
             const data = parseResult(result);
@@ -524,7 +528,7 @@ describe('combat_action consolidated tool', () => {
                 action: 'assist',
                 encounterId: testEncounterId,
                 actorId: 'hero-1',
-                targetId: 'goblin-1'
+                targetId: 'ally-1'
             }, ctx);
 
             const data = parseResult(result);
@@ -540,14 +544,14 @@ describe('combat_action consolidated tool', () => {
                 encounterId: testEncounterId,
                 actorId: 'hero-1',
                 readiedAction: 'Attack with sword',
-                trigger: 'When the goblin moves closer'
+                trigger: 'When an enemy enters reach'
             }, ctx);
 
             const data = parseResult(result);
             expect(data.success).toBe(true);
             expect(data.actionType).toBe('ready');
             expect(data.readiedAction).toBe('Attack with sword');
-            expect(data.trigger).toContain('goblin');
+            expect(data.trigger).toContain('enemy');
         });
 
         it('should accept "prepare" alias', async () => {
@@ -555,7 +559,7 @@ describe('combat_action consolidated tool', () => {
                 action: 'prepare',
                 encounterId: testEncounterId,
                 actorId: 'hero-1',
-                readiedAction: 'Cast Shield',
+                readiedAction: 'Attack',
                 trigger: 'When attacked'
             }, ctx);
 

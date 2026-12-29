@@ -393,6 +393,26 @@ describe('quest_manage consolidated tool', () => {
             expect(data.actionType).toBe('complete');
             expect(data.rewards.xp).toBe(500);
             expect(data.rewards.gold).toBe(100);
+            const repo = new CharacterRepository(getDb());
+            const retry = await handleQuestManage({
+                action: 'complete', characterId: testCharacterId, questId: testQuestId
+            }, ctx);
+            expect(parseResult(retry).error).toBe(true);
+            expect(repo.findById(testCharacterId)).toMatchObject({ xp: 500, currency: { gold: 100 } });
+        });
+
+        it('rolls back all rewards if an item cannot be granted', async () => {
+            const db = getDb();
+            const setItems = (items: string[]) => db.prepare('UPDATE quests SET rewards=? WHERE id=?')
+                .run(JSON.stringify({ experience: 500, gold: 100, items }), testQuestId);
+            const complete = () => handleQuestManage({
+                action: 'complete', characterId: testCharacterId, questId: testQuestId
+            }, ctx);
+            setItems(['no-such-item']);
+            expect(parseResult(await complete()).error).toBe(true);
+            expect(new CharacterRepository(db).findById(testCharacterId)).toMatchObject({ xp: 0, currency: { gold: 0 } });
+            setItems([]);
+            expect(parseResult(await complete()).success).toBe(true);
         });
 
         it('should accept "finish" alias', async () => {

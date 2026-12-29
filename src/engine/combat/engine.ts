@@ -42,6 +42,9 @@ export interface CombatParticipant {
     reactionUsed?: boolean;    // Whether reaction has been used this round
     hasDisengaged?: boolean;   // Whether creature took disengage action this turn
     // ACTION ECONOMY
+    dodging?: boolean;
+    helpedBy?: string;
+    readyAttack?: 'attacked' | 'approach';
     actionUsed?: boolean;          // Has used main Action this turn
     bonusActionUsed?: boolean;     // Has used Bonus Action this turn
     spellsCast?: {                 // Track spells cast this turn for Bonus Action Rule
@@ -593,7 +596,7 @@ export class CombatEngine {
     /**
      * HIGH-002: Calculate damage after applying resistance/vulnerability/immunity
      */
-    private calculateDamageWithModifiers(
+    calculateDamageWithModifiers(
         baseDamage: number,
         damageType: string | undefined,
         target: CombatParticipant
@@ -626,6 +629,43 @@ export class CombatEngine {
      * Execute an attack with full transparency
      * Returns detailed breakdown of what happened
      */
+    isDodging(target: CombatParticipant): boolean {
+        return !!target.dodging && this.canTakeActions(target.id) && (target.movementSpeed ?? 30) > 0;
+    }
+
+    // Only consume Help on an actual attack roll. Opposite modifiers cancel.
+    attackMode(actor: CombatParticipant, target: CombatParticipant): number {
+        const helped = !!actor.helpedBy;
+        delete actor.helpedBy;
+        return Number(helped) - Number(this.isDodging(target));
+    }
+
+    private attackCheck(actor: CombatParticipant, target: CombatParticipant, bonus: number, dc: number) {
+        const mode = this.attackMode(actor, target);
+        const first = this.rng.checkDegreeDetailed(bonus, dc);
+        if (!mode) return first;
+        const second = this.rng.checkDegreeDetailed(bonus, dc);
+        return (second.roll - first.roll) * mode > 0 ? second : first;
+    }
+
+    // Resolve only events witnessed by the engine. A reaction cannot recursively
+    // trigger another readied attack. Movement is checked at its destination.
+    resolveReadied(actor: CombatParticipant, attackedId?: string, origin?: { x: number; y: number }) {
+        const results: CombatActionResult[] = [];
+        if (!actor.position) return results;
+        for (const guard of this.state?.participants ?? []) {
+            if (!guard.readyAttack || guard.isEnemy === actor.isEnemy || !guard.position ||
+                !this.isAdjacent(guard.position, actor.position) || actor.hp <= 0) continue;
+            if (guard.readyAttack === 'attacked' ? attackedId !== guard.id :
+                !origin || this.isAdjacent(guard.position, origin)) continue;
+            if (!this.validateActionEconomy(guard.id, 'reaction').valid) continue;
+            this.commitAction(guard.id, 'reaction');
+            results.push(this.executeAttack(guard.id, actor.id, guard.attackBonus ?? 2,
+                actor.ac ?? 10, guard.attackDamage ?? '1d6'));
+        }
+        return results;
+    }
+
     executeAttack(
         actorId: string,
         targetId: string,
@@ -651,7 +691,7 @@ export class CombatEngine {
         const hpBefore = target.hp;
 
         // Roll with full transparency
-        const attackRoll = this.rng.checkDegreeDetailed(attackBonus, dc);
+        const attackRoll = this.attackCheck(actor, target, attackBonus, dc);
 
         let damageDealt = 0;
         let damageModifier: 'immune' | 'resistant' | 'vulnerable' | 'normal' = 'normal';
@@ -1092,6 +1132,11 @@ export class CombatEngine {
     private resetTurnResources(participant: CombatParticipant): void {
         participant.reactionUsed = false;
         participant.hasDisengaged = false;
+        delete participant.dodging;
+        delete participant.readyAttack;
+        for (const ally of this.state?.participants ?? []) {
+            if (ally.helpedBy === participant.id) delete ally.helpedBy;
+        }
         participant.hasDashed = false;
         participant.actionUsed = false;
         participant.bonusActionUsed = false;
@@ -1378,6 +1423,7 @@ export class CombatEngine {
             participant.bonusActionUsed = true;
             if (spellLevel !== undefined) participant.spellsCast.bonus = spellLevel;
         } else if (actionType === 'reaction') {
+            delete participant.readyAttack;
             participant.reactionUsed = true;
             if (spellLevel !== undefined) participant.spellsCast.reaction = spellLevel;
         }
@@ -1461,7 +1507,7 @@ export class CombatEngine {
         if (!target) throw new Error(`Target ${targetId} not found`);
 
         // Mark reaction as used
-        attacker.reactionUsed = true;
+        this.commitAction(attackerId, 'reaction');
 
         // Use the combatants' real numbers when the encounter has them. The
         // initiative-based estimate is only a fallback: on its own it turned
@@ -1474,7 +1520,7 @@ export class CombatEngine {
         const baseDamage = this.rng.roll('1d6') + 2;
 
         const hpBefore = target.hp;
-        const attackRoll = this.rng.checkDegreeDetailed(attackBonus, targetAC);
+        const attackRoll = this.attackCheck(attacker, target, attackBonus, targetAC);
 
         let damageDealt = 0;
         if (attackRoll.isHit) {
