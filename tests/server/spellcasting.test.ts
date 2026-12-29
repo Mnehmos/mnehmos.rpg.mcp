@@ -171,11 +171,13 @@ function getTestContext(): { sessionId: string } {
     return { sessionId: TEST_SESSION_ID };
 }
 
-async function setupCombatEncounter(characterId: string): Promise<string> {
+async function setupCombatEncounter(characterId: string, allyId?: string): Promise<string> {
+    const ally = allyId && allyId !== characterId ? await getCharacter(allyId) : null;
     const response = await handleCreateEncounter({
         seed: `test-encounter-${uuid()}`,
         participants: [
             { id: characterId, name: 'Test Character', hp: 20, maxHp: 20, initiativeBonus: 0 },
+            ally ? { id: ally.id, name: ally.name, hp: ally.hp, maxHp: ally.maxHp, initiativeBonus: 0 } :
             { id: 'dummy-target', name: 'Training Dummy', hp: 100, maxHp: 100, initiativeBonus: 0 }
         ]
     }, getTestContext() as any);
@@ -216,7 +218,7 @@ interface SpellCastTestResult {
 }
 
 async function castSpell(characterId: string, spellName: string, options: Record<string, unknown> = {}): Promise<SpellCastTestResult> {
-    const encounterId = (options.encounterId as string) || await setupCombatEncounter(characterId);
+    const encounterId = (options.encounterId as string) || await setupCombatEncounter(characterId, options.targetId as string | undefined);
     const response = await handleExecuteCombatAction({
         encounterId,
         action: 'cast_spell',
@@ -621,7 +623,7 @@ describe('Category 4: Damage Validation', () => {
         // Cure Wounds should provide healing, not damage
         expect(result.healing).toBeGreaterThan(0);
         expect(result.damage).toBeUndefined();
-        // Note: HP updates happen in combat state, database sync happens at encounter end
+        expect((await getCharacter(ally.id!))?.hp).toBe(20 + result.healing!);
     });
 
     // 4.6 - Upcast damage scales correctly
@@ -894,7 +896,7 @@ describe('Category 7: Concentration Mechanics', () => {
             knownSpells: ['Haste', 'Fly']
         });
         const ally = await createTestCharacter({});
-        const encounterId = await setupCombatEncounter(wizard.id!);
+        const encounterId = await setupCombatEncounter(wizard.id!, ally.id);
 
         await castSpell(wizard.id!, 'Haste', { targetId: ally.id, encounterId });
         await handleAdvanceTurn({ encounterId }, getTestContext() as any);

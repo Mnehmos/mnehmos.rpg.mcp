@@ -69,6 +69,7 @@ import { setCombatPubSub } from './handlers/combat-handlers.js';
 // Agent runtime
 import { ProviderFactory } from '../agent/provider/factory.js';
 import { schemaShape } from './schema-shape.js';
+import { restrictedCombat, restrictedDescription, restrictedInput } from './restricted-combat.js';
 import { createShutdown } from './shutdown.js';
 
 /**
@@ -123,6 +124,16 @@ function buildServer(
     name: 'rpg-mcp',
     version: '1.0.3'
   });
+
+  const locked = process.env.RPG_LOCKED_ENCOUNTER;
+  if (locked === undefined && process.env.RPG_LOCKED_ACTORS !== undefined)
+    throw new Error('RPG_LOCKED_ACTORS requires RPG_LOCKED_ENCOUNTER');
+  if (locked !== undefined) {
+    const play = withSession(restrictedInput, restrictedCombat(locked, process.env.RPG_LOCKED_ACTORS));
+    server.tool('combat_play', restrictedDescription, restrictedInput.shape,
+      serializedHandler(auditLogger.wrapHandler('combat_play', atomicHandler(play))));
+    return server;
+  }
 
   registerEventTools(server, pubsub, { liveNotifications: options.liveNotifications });
 

@@ -10,7 +10,9 @@ import { SessionContext } from '../types.js';
 import { RichFormatter } from '../utils/formatter.js';
 import { handleExecuteCombatAction } from '../handlers/combat-handlers.js';
 import { getCombatManager } from '../state/combat-manager.js';
-import { getDomainServices } from '../domain-services.js';
+import { getDb } from '../../storage/index.js';
+import { EncounterRepository } from '../../storage/repos/encounter.repo.js';
+import { CombatActionLogRepository } from '../../storage/repos/combat-action-log.repo.js';
 import { CombatEngine } from '../../engine/combat/engine.js';
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -65,6 +67,7 @@ const CastSpellSchema = z.object({
     spellName: z.string(),
     targetId: z.string().optional(),
     targetIds: z.array(z.string()).optional(),
+    targetPosition: z.object({ x: z.number().int(), y: z.number().int() }).optional(),
     slotLevel: z.number().int().min(1).max(9).optional()
 });
 
@@ -103,6 +106,70 @@ const ReadySchema = z.object({
 // ═══════════════════════════════════════════════════════════════════════════
 // ACTION DEFINITIONS
 // ═══════════════════════════════════════════════════════════════════════════
+
+type Support = z.infer<typeof DashSchema | typeof DodgeSchema | typeof HelpSchema | typeof ReadySchema>;
+
+async function supportAction(params: Support, ctx?: SessionContext) {
+    if (!ctx) throw new Error('No session context');
+    const { action, actorId, encounterId } = params;
+    const key = `${ctx.sessionId}:${encounterId}`;
+    const db = getDb();
+    const repo = new EncounterRepository(db);
+    if (repo.findById(encounterId)?.status !== 'active') throw new Error('Active encounter not found');
+    let engine = getCombatManager().get(key);
+    if (!engine) {
+        engine = new CombatEngine(encounterId);
+        engine.loadState(repo.loadState(encounterId));
+        getCombatManager().create(key, engine);
+    }
+    const state = engine.getState();
+    const actor = state?.participants.find(p => p.id === actorId);
+    if (!state || !actor) throw new Error('Actor not found');
+    if (engine.getCurrentParticipant()?.id !== actorId) throw new Error('Action requires your turn');
+    const check = engine.validateActionEconomy(actorId, 'action');
+    if (!check.valid) throw new Error(check.error);
+    let effect: string;
+    switch (params.action) {
+        case 'dash': {
+            const result = engine.applyDash(actorId);
+            if (!result.ok) throw new Error(result.error);
+            effect = `Movement budget doubled for this turn (${result.movementRemaining}ft remaining)`;
+            break;
+        }
+        case 'dodge':
+            actor.dodging = true;
+            effect = 'Incoming attacks have disadvantage and DEX spell saves have advantage until your next turn.';
+            break;
+        case 'help': {
+            const ally = state.participants.find(p => p.id === params.targetId);
+            if (!ally || ally === actor || ally.isEnemy !== actor.isEnemy || ally.hp <= 0)
+                throw new Error('Help requires another living ally');
+            if (ally.helpedBy) throw new Error('Ally already has Help');
+            ally.helpedBy = actor.id;
+            effect = 'Ally gets advantage on the next attack before your next turn.';
+            break;
+        }
+        case 'ready': {
+            if (actor.reactionUsed) throw new Error('Reaction already spent');
+            if (!/^(attack|melee attack|attack with sword)$/i.test(params.readiedAction))
+                throw new Error('Ready supports a melee attack only');
+            const trigger = params.trigger.toLowerCase();
+            if (trigger === 'when attacked') actor.readyAttack = 'attacked';
+            else if (trigger === 'when an enemy enters reach') actor.readyAttack = 'approach';
+            else throw new Error('Use "when attacked" or "when an enemy enters reach"');
+            effect = 'One melee reaction against an adjacent enemy on the specified trigger before your next turn.';
+            break;
+        }
+    }
+    engine.commitAction(actorId, 'action');
+    repo.saveState(encounterId, state);
+    new CombatActionLogRepository(db).log({
+        encounterId, round: state.round, turnIndex: state.currentTurnIndex,
+        actorId, actorName: actor.name, actionType: action, resultSummary: effect,
+        targetIds: params.action === 'help' ? [params.targetId] : undefined
+    });
+    return { ...params, actionType: action, success: true, effect, movementRemaining: actor.movementRemaining };
+}
 
 const definitions: Record<CombatAction, ActionDefinition> = {
     attack: {
@@ -181,6 +248,7 @@ const definitions: Record<CombatAction, ActionDefinition> = {
                 spellName: params.spellName,
                 targetId: params.targetId,
                 targetIds: params.targetIds,
+                targetPosition: params.targetPosition,
                 slotLevel: params.slotLevel
             }, ctx);
             return extractResultData(result, 'cast_spell');
@@ -188,122 +256,10 @@ const definitions: Record<CombatAction, ActionDefinition> = {
         aliases: ['cast', 'spell', 'magic', 'invoke']
     },
 
-    dash: {
-        schema: DashSchema,
-        handler: async (params: z.infer<typeof DashSchema>, ctx?: SessionContext) => {
-            if (!ctx) throw new Error('No session context');
-
-            const sessionKey = `${ctx.sessionId}:${params.encounterId}`;
-            let engine = getCombatManager().get(sessionKey);
-
-            // Auto-load from DB if the engine isn't in memory (matches the
-            // pattern in handleExecuteCombatAction). Without this, dash
-            // returned "not found" after a process restart even when the
-            // encounter still existed and other actions worked.
-            //
-            // Race-safe restore (PR #60 reviewer ask): two concurrent
-            // requests can both find the engine missing and both load from
-            // DB. CombatManager.create throws if the key already exists, so
-            // wrap the create in a try/get fallback — the loser of the race
-            // adopts the winner's engine.
-            if (!engine) {
-                const persisted = getDomainServices().encounter.loadState(params.encounterId);
-                if (persisted) {
-                    // Re-check in case another concurrent request restored it
-                    // between our initial get() and now.
-                    engine = getCombatManager().get(sessionKey);
-                    if (!engine) {
-                        const candidate = new CombatEngine(params.encounterId);
-                        candidate.loadState(persisted);
-                        try {
-                            getCombatManager().create(sessionKey, candidate);
-                            engine = candidate;
-                        } catch {
-                            // Lost the race — adopt the engine the winner created.
-                            engine = getCombatManager().get(sessionKey);
-                        }
-                    }
-                }
-            }
-
-            if (!engine) {
-                return {
-                    error: true,
-                    actionType: 'dash',
-                    message: `Encounter ${params.encounterId} not found.`
-                };
-            }
-            const result = engine.applyDash(params.actorId);
-            if (!result.ok) {
-                return {
-                    error: true,
-                    actionType: 'dash',
-                    actorId: params.actorId,
-                    message: result.error
-                };
-            }
-            return {
-                success: true,
-                actionType: 'dash',
-                actorId: params.actorId,
-                movementRemaining: result.movementRemaining,
-                effect: `Movement speed doubled for this turn (budget now ${result.movementRemaining}ft)`,
-                message: `${params.actorId} takes the Dash action. Movement doubled; ${result.movementRemaining}ft remaining.`
-            };
-        },
-        aliases: ['sprint', 'run', 'hustle']
-    },
-
-    dodge: {
-        schema: DodgeSchema,
-        handler: async (params: z.infer<typeof DodgeSchema>, ctx?: SessionContext) => {
-            if (!ctx) throw new Error('No session context');
-            // Dodge grants advantage on DEX saves, attackers have disadvantage
-            return {
-                success: true,
-                actionType: 'dodge',
-                actorId: params.actorId,
-                effect: 'Attacks against you have disadvantage. Advantage on DEX saves until your next turn.',
-                message: `${params.actorId} takes the Dodge action.`
-            };
-        },
-        aliases: ['evade', 'defensive']
-    },
-
-    help: {
-        schema: HelpSchema,
-        handler: async (params: z.infer<typeof HelpSchema>, ctx?: SessionContext) => {
-            if (!ctx) throw new Error('No session context');
-            // Help grants advantage to an ally's next attack/check
-            return {
-                success: true,
-                actionType: 'help',
-                actorId: params.actorId,
-                targetId: params.targetId,
-                effect: `${params.targetId} gains advantage on their next attack roll or ability check.`,
-                message: `${params.actorId} helps ${params.targetId}.`
-            };
-        },
-        aliases: ['assist', 'aid']
-    },
-
-    ready: {
-        schema: ReadySchema,
-        handler: async (params: z.infer<typeof ReadySchema>, ctx?: SessionContext) => {
-            if (!ctx) throw new Error('No session context');
-            // Ready holds an action for a trigger
-            return {
-                success: true,
-                actionType: 'ready',
-                actorId: params.actorId,
-                readiedAction: params.readiedAction,
-                trigger: params.trigger,
-                effect: `Readied action: "${params.readiedAction}" when "${params.trigger}"`,
-                message: `${params.actorId} readies an action.`
-            };
-        },
-        aliases: ['prepare', 'hold', 'wait']
-    }
+    dash: { schema: DashSchema, handler: supportAction, aliases: ['sprint', 'run', 'hustle'] },
+    dodge: { schema: DodgeSchema, handler: supportAction, aliases: ['evade', 'defensive'] },
+    help: { schema: HelpSchema, handler: supportAction, aliases: ['assist', 'aid'] },
+    ready: { schema: ReadySchema, handler: supportAction, aliases: ['prepare', 'hold', 'wait'] }
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -380,7 +336,7 @@ Validates spell, rolls damage, applies effects, handles saves - all automatic.
 
 🛡️ DEFENSIVE:
 - dodge - Disadvantage on attacks against you, advantage on DEX saves
-- ready - Prepare an action with a trigger
+- ready - Melee attack only. Trigger: "when attacked" (weapon attack) or "when an enemy enters reach" (ends move adjacent)
 
 Aliases: hit/strike→attack, cast/spell→cast_spell, sprint→dash, evade→dodge.`,
     actionSchemas: router.actionSchemas,
@@ -390,7 +346,7 @@ Aliases: hit/strike→attack, cast/spell→cast_spell, sprint→dash, evade→do
         actorId: z.string().describe('ID of the acting character'),
         targetId: z.string().optional().describe('Target ID (attack, heal, help)'),
         targetIds: z.array(z.string()).optional().describe('Multiple targets (AoE spells)'),
-        targetPosition: z.object({ x: z.number(), y: z.number() }).optional().describe('Target position (move, dash)'),
+        targetPosition: z.object({ x: z.number(), y: z.number() }).optional().describe('Target position (move, spherical spell center)'),
         attackBonus: z.number().optional().describe('Attack bonus modifier'),
         dc: z.number().optional().describe('DC for the attack'),
         damage: z.union([z.number(), z.string()]).optional().describe('Damage amount or dice'),

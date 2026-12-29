@@ -6,6 +6,7 @@
  */
 
 import { z } from 'zod';
+import { TokenSchema } from '../../schema/encounter.js';
 import { randomUUID } from 'crypto';
 import { createActionRouter, ActionDefinition, McpResponse } from '../../utils/action-router.js';
 import { SessionContext } from '../types.js';
@@ -42,6 +43,7 @@ const ParticipantSchema = z.object({
     id: z.string(),
     name: z.string(),
     initiativeBonus: z.number().int().default(0),
+    abilityScores: TokenSchema.shape.abilityScores,
     initiative: z.number().int().optional().describe('Optional pre-rolled initiative; otherwise the engine rolls it'),
     hp: z.number().int().nonnegative(), // Allow 0 HP for dying characters
     maxHp: z.number().int().positive(),

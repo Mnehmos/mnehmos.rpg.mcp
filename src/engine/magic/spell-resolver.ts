@@ -83,6 +83,7 @@ export interface SpellResolutionOptions {
      * rolled-back call. Defaults to Math.random outside combat.
      */
     random?: () => number;
+    attackMode?: () => number;
 }
 
 export interface SpellResolutionResult {
@@ -195,7 +196,12 @@ export function resolveSpell(
                     result.damage = result.damageApplied;
                 } else {
                     // Spell attack roll
-                    const attackRoll = Math.floor(random() * 20) + 1;
+                    const mode = options.attackMode?.() ?? 0;
+                    let attackRoll = Math.floor(random() * 20) + 1;
+                    if (mode) {
+                        const other = Math.floor(random() * 20) + 1;
+                        attackRoll = mode > 0 ? Math.max(attackRoll, other) : Math.min(attackRoll, other);
+                    }
                     result.attackRoll = attackRoll;
                     result.attackTotal = attackRoll + spellAttackBonus;
 

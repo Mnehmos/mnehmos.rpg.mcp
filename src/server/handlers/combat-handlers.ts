@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { TokenSchema } from '../../schema/encounter.js';
 import { randomUUID } from 'crypto';
 import { CombatEngine, CombatParticipant, CombatState, CombatActionResult } from '../../engine/combat/engine.js';
 import { SpatialEngine } from '../../engine/spatial/engine.js';
@@ -11,7 +12,7 @@ import { EncounterRepository } from '../../storage/repos/encounter.repo.js';
 import { SessionContext } from '../types.js';
 
 // CRIT-006: Import spellcasting validation and resolution
-import { validateSpellCast, consumeSpellSlot, calculateSpellSaveDC } from '../../engine/magic/spell-validator.js';
+import { validateSpellRange, validateSpellCast, consumeSpellSlot, calculateSpellSaveDC } from '../../engine/magic/spell-validator.js';
 import { resolveSpell } from '../../engine/magic/spell-resolver.js';
 import { CharacterRepository } from '../../storage/repos/character.repo.js';
 import { ConcentrationRepository } from '../../storage/repos/concentration.repo.js';
@@ -96,6 +97,12 @@ function buildStateJson(state: CombatState, encounterId: string, sessionId?: str
             isEnemy: p.isEnemy,
             conditions: p.conditions.map(c => c.type),
             isDefeated: p.hp <= 0,
+            actionUsed: !!p.actionUsed,
+            bonusActionUsed: !!p.bonusActionUsed,
+            reactionUsed: !!p.reactionUsed,
+            dodging: !!p.dodging,
+            helpedBy: p.helpedBy,
+            readyAttack: p.readyAttack,
             isCurrentTurn: p.id === currentParticipant?.id,
             // Spatial visualization data
             position: p.position ?? null,
@@ -575,6 +582,7 @@ Example (use real UUID from context for player character!):
                 id: z.string(),
                 name: z.string(),
                 initiativeBonus: z.number().int().default(0),
+                abilityScores: TokenSchema.shape.abilityScores,
                 initiative: z.number().int().optional().describe('Optional pre-rolled initiative; otherwise the engine rolls it'),
                 hp: z.number().int().nonnegative(), // Allow 0 HP for dying characters
                 maxHp: z.number().int().positive(),
@@ -1105,6 +1113,7 @@ export async function handleCreateEncounter(args: unknown, ctx: SessionContext) 
             maxHp: p.maxHp,
             ...(p.initiative !== undefined ? { initiative: p.initiative } : {}),
             initiativeBonus: p.initiativeBonus ?? 0,
+            abilityScores: p.abilityScores,
             isEnemy: p.isEnemy ?? false,
             hasLairActions: p.hasLairActions ?? false,
             conditions: p.conditions || [],
@@ -1167,11 +1176,14 @@ export async function handleCreateEncounter(args: unknown, ctx: SessionContext) 
             size: p.size ?? 'medium'
         })),
         round: state.round,
+        terrain: state.terrain,
         activeTokenId: state.turnOrder[state.currentTurnIndex],
         status: 'active',
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
     });
+
+    repo.savePlayCheckpoint(encounterId, 0, engine.snapshot().rng);
 
     // Build response with BOTH text and JSON
     // Include sessionId in state JSON so frontend knows which session to query
@@ -1246,6 +1258,19 @@ export async function handleGetEncounterState(args: unknown, ctx: SessionContext
     };
 }
 
+function persistHpChanges(state: CombatState, previous: Map<string, number>) {
+    const characters = new CharacterRepository(getDb());
+    const changes: Record<string, { before: number; after: number }> = Object.create(null);
+    for (const p of state.participants) {
+        const before = previous.get(p.id);
+        if (before === undefined || before === p.hp) continue;
+        changes[p.id] = { before, after: p.hp };
+        const character = characters.findById(p.id);
+        if (character && character.hp !== p.hp) characters.update(p.id, { hp: p.hp });
+    }
+    return changes;
+}
+
 export async function handleExecuteCombatAction(args: unknown, ctx: SessionContext) {
     const parsed = CombatTools.EXECUTE_COMBAT_ACTION.inputSchema.parse(args);
     let engine = getCombatManager().get(`${ctx.sessionId}:${parsed.encounterId}`);
@@ -1264,6 +1289,11 @@ export async function handleExecuteCombatAction(args: unknown, ctx: SessionConte
         engine.loadState(state);
         getCombatManager().create(`${ctx.sessionId}:${parsed.encounterId}`, engine);
     }
+
+    const initial = engine.getState();
+    if (!initial) throw new Error('No active encounter');
+    const hpBeforeAction = new Map(initial.participants.map(p => [p.id, p.hp]));
+    const origin = initial.participants.find(p => p.id === parsed.actorId)?.position;
 
     // Turn-identity advisory (issue #49). Every action routed through this
     // handler (attack / cast_spell / move / dash / dodge / help / heal /
@@ -1737,11 +1767,17 @@ export async function handleExecuteCombatAction(args: unknown, ctx: SessionConte
             throw new Error(`Character ${parsed.actorId} not found in database. Spellcasting requires a character record with class and spell slots.`);
         }
 
-        // Get target (needed for validation of range)
-        // Re-use logic: defined outside or define here once?
-        // Note: variable 'target' is defined later in the file.
-        // We will define it here as 'validationTarget' to avoid conflict, or check if we can hoist.
-        const validationTarget = currentState.participants.find(p => p.id === parsed.targetId);
+        if (parsed.targetId && parsed.targetIds?.length) throw new Error('Supply targetId or targetIds, not both');
+        const ids = parsed.targetIds?.length ? parsed.targetIds : parsed.targetId?.split(',') ?? [];
+        const allTargetIds = [...new Set(ids.map(id => id.trim()))];
+        const targets = allTargetIds.map(id => {
+            const participant = currentState.participants.find(p => p.id === id);
+            if (!participant) throw new Error(`Unknown spell target: ${id}`);
+            return participant;
+        });
+        if (targets.length === 1) parsed.targetId = targets[0].id;
+        parsed.targetIds = allTargetIds;
+        const validationTarget = targets[0];
 
         // Validate spell cast (CRIT-006 core validation)
         const validation = validateSpellCast(casterChar, parsed.spellName, parsed.slotLevel, {
@@ -1757,6 +1793,38 @@ export async function handleExecuteCombatAction(args: unknown, ctx: SessionConte
         // Spell is valid - resolve effects
         const spell = validation.spell!;
         const effectiveSlotLevel = validation.effectiveSlotLevel || spell.level;
+
+        const center = parsed.targetPosition;
+        const area = spell.areaOfEffect;
+        const sphere = center && area?.shape === 'sphere';
+        if (sphere) {
+            if (targets.length) throw new Error('Give the center of the sphere without a target list');
+            for (const p of currentState.participants) {
+                if (!p.position) throw new Error('Area targeting requires positions for every participant');
+                if (Math.hypot(p.position.x - center.x, p.position.y - center.y) * 5 <= area.size) {
+                    targets.push(p);
+                    allTargetIds.push(p.id);
+                }
+            }
+        }
+        if (!targets.length && spell.targetType === 'self') {
+            targets.push(actor);
+            allTargetIds.push(actor.id);
+            parsed.targetId = actor.id;
+        }
+        if (!sphere && !targets.length && spell.effects.some(e => e.type === 'healing' || e.type === 'damage'))
+            throw new Error('A damaging or healing spell requires a target');
+        if (spell.targetType === 'creature' || spell.targetType === 'self') {
+            // Higher slots add dice for most spells, not extra recipients.
+            const allowed = /^(hold person|charm person|hold monster|invisibility|fly|longstrider|heroism)$/i.test(spell.name)
+                ? 1 + Math.max(0, effectiveSlotLevel - spell.level) : 1;
+            if (targets.length > allowed) throw new Error(`${spell.name} affects one target at base level (maximum ${allowed})`);
+        }
+        for (const target of targets) {
+            if (sphere || !actor.position || !target.position || target === validationTarget) continue;
+            const range = validateSpellRange(spell, actor.position, target.position, { casterId: actor.id, targetId: target.id });
+            if (!range.valid) throw new Error(range.reason);
+        }
 
         // ACTION ECONOMY VALIDATION
         const actionType = parseCastingTime(spell.castingTime);
@@ -1804,22 +1872,9 @@ export async function handleExecuteCombatAction(args: unknown, ctx: SessionConte
         const spellRandom = () => engine!.random();
         const resolution = resolveSpell(spell, casterChar, effectiveSlotLevel, {
             targetAC,
+            attackMode: () => validationTarget ? engine.attackMode(actor, validationTarget) : 0,
             random: spellRandom
         });
-
-        // Collect all targets (support both single targetId and multiple targetIds for AoE)
-        // Also handle comma-separated targetId strings since LLMs often format this way
-        const allTargetIds: string[] = [];
-        if (parsed.targetIds && parsed.targetIds.length > 0) {
-            allTargetIds.push(...parsed.targetIds);
-        } else if (parsed.targetId) {
-            // Parse comma-separated targetId string (e.g., "goblin-1,goblin-2,goblin-3")
-            if (parsed.targetId.includes(',')) {
-                allTargetIds.push(...parsed.targetId.split(',').map((id: string) => id.trim()));
-            } else {
-                allTargetIds.push(parsed.targetId);
-            }
-        }
 
         // Track results for each target
         const damageResults: { 
@@ -1845,25 +1900,13 @@ export async function handleExecuteCombatAction(args: unknown, ctx: SessionConte
         // a +2 proficiency for everyone, and could produce a fractional DC.
         const spellSaveDC = casterChar.spellSaveDC || calculateSpellSaveDC(casterChar);
 
-        // A spell aimed at one creature hits one creature. Upcasting can add a
-        // target per slot level (Hold Person and its kin); a cantrip cannot.
-        if (spell.targetType === 'creature' || spell.targetType === 'self') {
-            const allowed = 1 + Math.max(0, spell.level > 0 ? effectiveSlotLevel - spell.level : 0);
-            if (allTargetIds.length > allowed) {
-                throw new Error(
-                    `${spell.name} affects one target` +
-                    (allowed > 1 ? ` (up to ${allowed} at slot level ${effectiveSlotLevel})` : '') +
-                    `, but ${allTargetIds.length} were given. Cast it at a single targetId.`
-                );
-            }
-        }
-
         // For a spell that allows a save, each target rolls its own below. The
         // resolver also rolls one generic save and bakes it into
         // `resolution.damage`; starting from that halved or zeroed the spell
         // for every target before any of them had rolled. Start from the dice.
         const baseDamage = requiresSave ? (resolution.damageRolled ?? 0) : (resolution.damage ?? 0);
 
+        if (sphere && !targets.length) resolution.damage = 0;
         // Apply damage/healing to ALL targets
         if (baseDamage > 0 && allTargetIds.length > 0) {
             const db = getDb();
@@ -1893,7 +1936,11 @@ export async function handleExecuteCombatAction(args: unknown, ctx: SessionConte
                         'charisma': 'cha', 'cha': 'cha'
                     };
                     const abilityKey = abilityMap[saveType!.toLowerCase()] || 'dex';
-                    const abilityScore = targetParticipant.abilityScores?.[abilityKey as keyof typeof targetParticipant.abilityScores] ?? 10;
+                    if (abilityKey === 'dex' && engine.isDodging(targetParticipant)) {
+                        saveRoll = Math.max(saveRoll, Math.floor(spellRandom() * 20) + 1);
+                    }
+                    const scores = targetParticipant.abilityScores;
+                    const abilityScore = Object.entries(scores ?? {}).find(([k]) => k.startsWith(abilityKey))?.[1] ?? 10;
                     const saveMod = Math.floor((abilityScore - 10) / 2);
                     
                     saveTotal = saveRoll + saveMod;
@@ -1908,7 +1955,7 @@ export async function handleExecuteCombatAction(args: unknown, ctx: SessionConte
                     }
                 }
 
-                // Apply damage via engine's applyDamage (direct HP reduction)
+                damageDealt = engine.calculateDamageWithModifiers(damageDealt, damageType, targetParticipant).finalDamage;
                 if (damageDealt > 0) {
                     engine.applyDamage(tid, damageDealt);
                 }
@@ -1965,31 +2012,37 @@ export async function handleExecuteCombatAction(args: unknown, ctx: SessionConte
 
         // Report what actually happened to the targets, not the resolver's
         // generic save.
+        if (damageResults.length === 1) {
+            resolution.damage = damageResults[0].damageDealt ?? 0;
+            resolution.damageApplied = resolution.damage;
+        }
         if (requiresSave && damageResults.length > 0) {
             resolution.saveDC = spellSaveDC;
             if (damageResults.length === 1) {
                 const only = damageResults[0];
                 resolution.saveResult = only.saved ? 'passed' : 'failed';
-                resolution.damage = only.damageDealt ?? 0;
-                resolution.damageApplied = only.damageDealt ?? 0;
+
             } else {
                 resolution.damage = baseDamage;
             }
         }
 
-        // Handle healing (single target only for now)
-        let primaryTarget = currentState.participants.find(p => p.id === parsed.targetId);
-        const targetHpBefore = primaryTarget?.hp || 0;
-        
-        if (resolution.healing && resolution.healing > 0 && primaryTarget) {
-            engine.executeHeal(parsed.actorId, parsed.targetId!, resolution.healing);
-            primaryTarget = currentState.participants.find(p => p.id === parsed.targetId);
+        const primaryTarget = targets[0];
+        const targetHpBefore = primaryTarget ? hpBeforeAction.get(primaryTarget.id) ?? 0 : 0;
+        if (resolution.healing) {
+            let applied = 0;
+            for (const target of targets) {
+                applied += engine.executeHeal(actor.id, target.id, resolution.healing).healAmount ?? 0;
+            }
+            resolution.healing = applied;
         }
 
         // Consume spell slot (if not cantrip)
         if (effectiveSlotLevel > 0) {
             const updatedChar = consumeSpellSlot(casterChar, effectiveSlotLevel);
-            charRepo.update(casterChar.id, updatedChar);
+            charRepo.update(casterChar.id, {
+                spellSlots: updatedChar.spellSlots, pactMagicSlots: updatedChar.pactMagicSlots
+            });
         }
 
         // Handle concentration
@@ -2053,7 +2106,7 @@ export async function handleExecuteCombatAction(args: unknown, ctx: SessionConte
             output = formatSpellCastResult(actor.name, resolution, primaryTarget, targetHpBefore);
         } else {
             output = `\n✨ ${actor.name} casts ${spell.name}!\n`;
-            if (resolution.healing && resolution.healing > 0) {
+            if (resolution.healing !== undefined) {
                 output += `💚 Healing: ${resolution.healing}\n`;
             }
         }
@@ -2086,11 +2139,21 @@ export async function handleExecuteCombatAction(args: unknown, ctx: SessionConte
         throw new Error(`Unknown action: ${parsed.action}`);
     }
 
+    const acting = initial.participants.find(p => p.id === parsed.actorId);
+    if (acting && (parsed.action === 'attack' || parsed.action === 'move')) {
+        for (const reaction of engine.resolveReadied(acting, parsed.action === 'attack' ? parsed.targetId : undefined,
+            parsed.action === 'move' ? origin : undefined)) {
+            output += `\nReadied reaction: ${reaction.message}\n${reaction.detailedBreakdown}`;
+        }
+    }
+
     // Save state
     const state = engine.getState();
     if (state) {
         const db = getDb();
         const repo = new EncounterRepository(db);
+        // Persist the actual HP deltas, including healing, self-casts, and reactions.
+        const hpChanges = persistHpChanges(state, hpBeforeAction);
         repo.saveState(parsed.encounterId, state);
 
         // PLAYTEST-FIX: Log action to combat history for context compaction resilience
@@ -2098,15 +2161,6 @@ export async function handleExecuteCombatAction(args: unknown, ctx: SessionConte
             const actionLogRepo = new CombatActionLogRepository(db);
             const actor = state.participants.find(p => p.id === parsed.actorId);
             const target = parsed.targetId ? state.participants.find(p => p.id === parsed.targetId) : undefined;
-
-            // Build HP changes record
-            const hpChanges: Record<string, { before: number; after: number }> = {};
-            if (result.target && result.target.hpBefore !== result.target.hpAfter) {
-                hpChanges[result.target.id] = {
-                    before: result.target.hpBefore,
-                    after: result.target.hpAfter
-                };
-            }
 
             // Build concise summary for context reconstruction
             let summary = '';
@@ -2134,7 +2188,7 @@ export async function handleExecuteCombatAction(args: unknown, ctx: SessionConte
                 actorId: parsed.actorId,
                 actorName: actor?.name || parsed.actorId,
                 actionType: parsed.action,
-                targetIds: parsed.targetId ? [parsed.targetId] : undefined,
+                targetIds: parsed.action === 'cast_spell' ? parsed.targetIds : (parsed.targetId ? [parsed.targetId] : undefined),
                 resultSummary: summary,
                 resultDetail: result.detailedBreakdown,
                 damageDealt: result.damage,
@@ -2182,6 +2236,7 @@ export async function handleAdvanceTurn(args: unknown, ctx: SessionContext) {
     }
 
     const previousParticipant = engine.getCurrentParticipant();
+    const previousHp = new Map(engine.getState()?.participants.map(p => [p.id, p.hp]));
     engine.nextTurnWithConditions();
     const state = engine.getState();
 
@@ -2189,12 +2244,9 @@ export async function handleAdvanceTurn(args: unknown, ctx: SessionContext) {
     if (state) {
         const db = getDb();
         const repo = new EncounterRepository(db);
-        repo.saveState(parsed.encounterId, state);
-    }
-
-    // PLAYTEST-FIX: Sync HP from character database before display
-    if (state) {
+        persistHpChanges(state, previousHp);
         syncParticipantHpFromDb(state);
+        repo.saveState(parsed.encounterId, state);
     }
 
     let output = `\n⏭️ TURN ENDED: ${previousParticipant?.name}\n`;

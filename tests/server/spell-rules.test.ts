@@ -58,6 +58,49 @@ describe('spell rules', () => {
     });
     afterEach(() => { vi.restoreAllMocks(); });
 
+    it('deduplicates repeated Fireball targets before any saves', async () => {
+        createCaster('wiz', 'wizard', 5, { int: 18 }, ['Fireball']);
+        const enc = await encounter('once', [caster('wiz'), dummy('a')]);
+        rolls(MAX);
+        await cast(enc, 'wiz', 'Fireball', { targetIds: ['a', 'a'], slotLevel: 3 });
+        expect(hp(enc, 'a')).toBe(76);
+    });
+
+    it.each([{ targetId: 'ally' }, { targetIds: ['ally'] }])('persists healing for %j', async target => {
+        createCaster('brd', 'bard', 1, { cha: 18 }, ['Cure Wounds']);
+        createCaster('ally', 'bard', 1, {}, []);
+        const repo = new CharacterRepository(getDb());
+        repo.update('ally', { hp: 5 });
+        const enc = await encounter('heal', [caster('brd'), { ...caster('ally'), initiativeBonus: 0, hp: 5 }]);
+        rolls(MIN);
+        await cast(enc, 'brd', 'Cure Wounds', { ...target, slotLevel: 1 });
+        expect(hp(enc, 'ally')).toBe(10);
+        expect(repo.findById('ally')?.hp).toBe(10);
+    });
+
+    it('derives Fireball victims from positions, including allies, and honors immunity', async () => {
+        createCaster('wiz', 'wizard', 5, { int: 18 }, ['Fireball']);
+        const at = (x: number) => ({ position: { x, y: 1 } });
+        const enc = await encounter('blast', [{ ...caster('wiz'), ...at(1) },
+            dummy('ally', { ...at(6), isEnemy: false }), dummy('immune', { ...at(10), immunities: ['fire'] }),
+            dummy('outside', at(15))]);
+        rolls(MAX);
+        await cast(enc, 'wiz', 'Fireball', { targetPosition: { x: 10, y: 1 }, slotLevel: 3 });
+        expect([hp(enc, 'ally'), hp(enc, 'immune'), hp(enc, 'outside')]).toEqual([76, 100, 100]);
+    });
+
+    it('rejects unknown targets before spending slots or dice', async () => {
+        createCaster('wiz', 'wizard', 5, { int: 18 }, ['Fireball']);
+        const enc = await encounter('unknown', [caster('wiz'), dummy('a')]);
+        const engine = getCombatManager().get(`${ctx.sessionId}:${enc}`)!;
+        const prior = engine.snapshot();
+        const repo = new CharacterRepository(getDb());
+        const slots = repo.findById('wiz')?.spellSlots;
+        await expect(cast(enc, 'wiz', 'Fireball', { targetIds: ['a', 'missing'] })).rejects.toThrow(/unknown/i);
+        expect(engine.snapshot()).toEqual(prior);
+        expect(repo.findById('wiz')?.spellSlots).toEqual(slots);
+    });
+
     describe('saving throws are rolled once, by the target', () => {
         it('Fireball: a target that saves takes half of the rolled damage, not a quarter', async () => {
             createCaster('wiz', 'wizard', 5, { int: 18 }, ['Fireball']);

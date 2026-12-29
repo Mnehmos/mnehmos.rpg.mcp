@@ -352,6 +352,10 @@ async function handleCompleteObjective(args: z.infer<typeof CompleteObjectiveSch
 }
 
 async function handleComplete(args: z.infer<typeof CompleteSchema>): Promise<object> {
+    return getDb().transaction(() => completeQuest(args)).immediate();
+}
+
+function completeQuest(args: z.infer<typeof CompleteSchema>): object {
     const { questRepo, characterRepo, inventoryRepo, itemRepo } = ensureDb();
 
     const character = characterRepo.findById(args.characterId);
@@ -386,15 +390,17 @@ async function handleComplete(args: z.infer<typeof CompleteSchema>): Promise<obj
         items: []
     };
 
-    // Grant items
+    const currency = character.currency ?? { gold: 0, silver: 0, copper: 0 };
+    characterRepo.update(character.id, {
+        xp: (character.xp ?? 0) + rewardsGranted.xp,
+        currency: { ...currency, gold: currency.gold + rewardsGranted.gold }
+    });
+    // Any missing item or failed write aborts the entire turn-in, including XP.
     for (const itemId of quest.rewards.items) {
-        try {
-            inventoryRepo.addItem(args.characterId, itemId, 1);
-            const item = itemRepo.findById(itemId);
-            rewardsGranted.items.push(item?.name || itemId);
-        } catch {
-            rewardsGranted.items.push(`${itemId} (not found)`);
-        }
+        const item = itemRepo.findById(itemId);
+        if (!item) throw new Error(`Quest reward item ${itemId} not found`);
+        inventoryRepo.addItem(args.characterId, itemId, 1);
+        rewardsGranted.items.push(item.name);
     }
 
     // Update quest log
